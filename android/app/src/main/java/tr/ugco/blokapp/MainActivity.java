@@ -54,6 +54,11 @@ import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.webkit.CookieManager;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.os.Message;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.Toast;
@@ -103,6 +108,8 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     private static final int ISTEK_GALERI = 77;
     // Tasarımdaki "Web görüntüleyici" bileşenleri: bileşen adı -> gerçek WebView
     private final HashMap<String, WebView> webler = new HashMap<String, WebView>();
+    // Web görüntüleyicinin açtığı pencereler (örn. "Google ile giriş" açılır penceresi)
+    private final ArrayList<WebView> popuplar = new ArrayList<WebView>();
     // Resim öğeleri Web/Kamera üstünde göstermek için native ImageView katmanları
     private final HashMap<String, ImageView> ustler = new HashMap<String, ImageView>();
 
@@ -187,6 +194,110 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             case "zh-CN": return Locale.SIMPLIFIED_CHINESE;
             default: return new Locale("tr", "TR");
         }
+    }
+
+    // ---- Web görüntüleyici ortak kurulumu (giriş/popup/çerez/hata desteği) ----
+    // id == null ise bu bir açılır pencere (popup) WebView'idir.
+    private void webAyarla(final WebView v, final String id) {
+        WebSettings ws = v.getSettings();
+        ws.setJavaScriptEnabled(true);
+        ws.setDomStorageEnabled(true);
+        ws.setDatabaseEnabled(true);
+        ws.setJavaScriptCanOpenWindowsAutomatically(true);   // window.open() (giriş pencereleri) çalışsın
+        ws.setSupportMultipleWindows(true);                  // onCreateWindow çağrılsın
+        ws.setMediaPlaybackRequiresUserGesture(false);
+        ws.setAllowFileAccess(false);
+
+        CookieManager cm = CookieManager.getInstance();
+        cm.setAcceptCookie(true);
+        if (Build.VERSION.SDK_INT >= 21) cm.setAcceptThirdPartyCookies(v, true);   // giriş sağlayıcılarının çerezi
+
+        v.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                return webDisAdres(url);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String finishedUrl) {
+                if (Build.VERSION.SDK_INT >= 21) CookieManager.getInstance().flush();   // oturum kalıcı olsun
+                if (id != null) {
+                    jsCagir("window.ugcoWebYuklendi&&window.ugcoWebYuklendi(" + JSONObject.quote(id) + "," + JSONObject.quote(finishedUrl == null ? "" : finishedUrl) + ")");
+                }
+            }
+
+            // Sayfa hiç açılamazsa beyaz ekran yerine nedenini göster
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request != null && request.isForMainFrame()) {
+                    String neden = "";
+                    if (Build.VERSION.SDK_INT >= 23 && error != null) neden = String.valueOf(error.getDescription());
+                    String adres = request.getUrl() == null ? "" : request.getUrl().toString();
+                    String html = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>"
+                            + "<body style='font-family:sans-serif;padding:24px;color:#333'>"
+                            + "<h3>Sayfa açılamadı</h3><p>" + android.text.TextUtils.htmlEncode(neden) + "</p>"
+                            + "<p style='word-break:break-all;color:#888;font-size:13px'>" + android.text.TextUtils.htmlEncode(adres) + "</p>"
+                            + "</body></html>";
+                    view.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null);
+                }
+            }
+        });
+
+        v.setWebChromeClient(new WebChromeClient() {
+            // Site yeni pencere açmak isterse (örn. "Google ile giriş") ekranın üstünde ayrı bir WebView'de aç
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
+                WebView p = new WebView(MainActivity.this);
+                webAyarla(p, null);
+                root.addView(p, new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                popuplar.add(p);
+                WebView.WebViewTransport t = (WebView.WebViewTransport) resultMsg.obj;
+                t.setWebView(p);
+                resultMsg.sendToTarget();
+                return true;
+            }
+
+            // Site window.close() derse (giriş bitince) açılır pencereyi kapat
+            @Override
+            public void onCloseWindow(WebView pencere) {
+                popupKapat(pencere);
+            }
+        });
+    }
+
+    // http/https/about/data/blob sayfaları WebView'de kalır; mailto:, tel:, intent: gibi adresler ilgili uygulamada açılır
+    private boolean webDisAdres(String url) {
+        if (url == null) return false;
+        String u = url.toLowerCase(Locale.ROOT);
+        if (u.startsWith("http:") || u.startsWith("https:") || u.startsWith("about:")
+                || u.startsWith("data:") || u.startsWith("blob:") || u.startsWith("javascript:") || u.startsWith("file:")) {
+            return false;
+        }
+        try {
+            Intent it = u.startsWith("intent:")
+                    ? Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
+                    : new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            it.addCategory(Intent.CATEGORY_BROWSABLE);
+            it.setComponent(null);
+            it.setSelector(null);
+            startActivity(it);
+        } catch (Exception e) {
+            // açacak uygulama yok: sessizce yoksay
+        }
+        return true;
+    }
+
+    private void popupKapat(final WebView p) {
+        root.post(new Runnable() {
+            public void run() {
+                if (popuplar.remove(p)) {
+                    root.removeView(p);
+                    p.stopLoading();
+                    p.destroy();
+                }
+            }
+        });
     }
 
     private void jsCagir(String js) {
@@ -625,6 +736,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
 
     @Override
     protected void onPause() {
+        if (Build.VERSION.SDK_INT >= 21) CookieManager.getInstance().flush();
         sensorKapat();
         kameraKapat();
         konumKapat();
@@ -1195,15 +1307,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
                     WebView v = webler.get(id);
                     if (v == null) {
                         v = new WebView(MainActivity.this);
-                        WebSettings ws = v.getSettings();
-                        ws.setJavaScriptEnabled(true);
-                        ws.setDomStorageEnabled(true);
-                        v.setWebViewClient(new WebViewClient() {
-                            @Override
-                            public void onPageFinished(WebView view, String finishedUrl) {
-                                jsCagir("window.ugcoWebYuklendi&&window.ugcoWebYuklendi(" + JSONObject.quote(id) + "," + JSONObject.quote(finishedUrl == null ? "" : finishedUrl) + ")");
-                            }
-                        });
+                        webAyarla(v, id);
                         webler.put(id, v);
                         root.addView(v);
                     }
@@ -1286,6 +1390,11 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
 
     @Override
     public void onBackPressed() {
+        if (!popuplar.isEmpty()) {
+            WebView p = popuplar.get(popuplar.size() - 1);
+            if (p.canGoBack()) p.goBack(); else popupKapat(p);
+            return;
+        }
         for (WebView v : webler.values()) {
             if (v.getVisibility() == View.VISIBLE && v.canGoBack()) {
                 v.goBack();
@@ -1305,6 +1414,8 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         konumKapat();
         kameraKapat();
         if (konusan != null) konusan.destroy();
+        for (WebView p : popuplar) p.destroy();
+        popuplar.clear();
         for (WebView v : webler.values()) v.destroy();
         webler.clear();
         if (tts != null) tts.shutdown();
