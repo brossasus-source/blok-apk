@@ -1353,6 +1353,30 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             });
         }
 
+        // Web görüntüleyicide tarama verilerini temizler. tip: gecmis | onbellek | cerez | hepsi
+        // Not: önbellek ve çerezler uygulamadaki TÜM web görüntüleyicileri etkiler. localStorage'a (uygulamanın
+        // kendi "Kaydet" blokları) bilerek dokunulmaz; WebStorage.deleteAllData() onları da silerdi.
+        @JavascriptInterface
+        public void webTemizle(final String id, final String tip) {
+            runOnUiThread(new Runnable() {
+                public void run() {
+                    boolean hepsi = "hepsi".equals(tip);
+                    WebView v = webler.get(id);
+                    if ((hepsi || "gecmis".equals(tip)) && v != null) v.clearHistory();
+                    if (hepsi || "onbellek".equals(tip)) (v != null ? v : web).clearCache(true);
+                    if (hepsi || "cerez".equals(tip)) {
+                        CookieManager cm = CookieManager.getInstance();
+                        if (Build.VERSION.SDK_INT >= 21) {
+                            cm.removeAllCookies(null);
+                            cm.flush();
+                        } else {
+                            cm.removeAllCookie();
+                        }
+                    }
+                }
+            });
+        }
+
         // Web görüntüleyicide açık sayfanın HTML kodunu/yazısını/adresini/başlığını okuyup
         // window.ugcoWebKod(id, durum, değer) ile JS tarafına bildirir (durum: 0=henüz yok,1=tamam,2=hata)
         @JavascriptInterface
