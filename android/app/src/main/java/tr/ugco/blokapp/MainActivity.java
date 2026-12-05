@@ -59,6 +59,10 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.os.Message;
+import android.os.Environment;
+import android.app.DownloadManager;
+import android.webkit.DownloadListener;
+import android.webkit.URLUtil;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.Toast;
@@ -110,6 +114,9 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     private final HashMap<String, WebView> webler = new HashMap<String, WebView>();
     // Web görüntüleyicinin açtığı pencereler (örn. "Google ile giriş" açılır penceresi)
     private final ArrayList<WebView> popuplar = new ArrayList<WebView>();
+    // blob: adresli indirmeler için tek kullanımlık, kısa ömürlü izin (yalnızca kullanıcı indirme başlattıysa)
+    private String blobJeton = null;
+    private long blobJetonZaman = 0;
     // Resim öğeleri Web/Kamera üstünde göstermek için native ImageView katmanları
     private final HashMap<String, ImageView> ustler = new HashMap<String, ImageView>();
 
@@ -243,6 +250,17 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             }
         });
 
+        // İndirme düğmeleri/bağlantıları: indirme dinleyicisi yoksa WebView hiçbir şey yapmaz
+        v.addJavascriptInterface(new BlobKopru(), "UgcoIndir");
+        v.setDownloadListener(new DownloadListener() {
+            @Override
+            public void onDownloadStart(String url, String userAgent, String contentDisposition, String mimeType, long contentLength) {
+                indirmeBaslat(v, url, userAgent, contentDisposition, mimeType);
+                // İndirme için açılıp boş kalan pencereyi kapat (blob indirmesinde pencere işini bitirene dek açık kalır)
+                if (id == null && !v.canGoBack() && url != null && !url.toLowerCase(Locale.ROOT).startsWith("blob:")) popupKapat(v);
+            }
+        });
+
         v.setWebChromeClient(new WebChromeClient() {
             // Site yeni pencere açmak isterse (örn. "Google ile giriş") ekranın üstünde ayrı bir WebView'de aç
             @Override
@@ -298,6 +316,155 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
                 }
             }
         });
+    }
+
+    // ---- Web görüntüleyicide dosya indirme ----
+    private void indirMesaj(final String m) {
+        runOnUiThread(new Runnable() {
+            public void run() { Toast.makeText(MainActivity.this, m, Toast.LENGTH_LONG).show(); }
+        });
+    }
+
+    private String indirAdTemizle(String ad) {
+        if (ad == null) ad = "";
+        ad = ad.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").trim();
+        if (ad.length() > 100) ad = ad.substring(ad.length() - 100);
+        if (ad.length() == 0 || ad.equals(".") || ad.equals("..")) ad = "indirilen_dosya";
+        return ad;
+    }
+
+    // http/https: Android'in indirme yöneticisi (bildirim + ilerleme); data: ve blob: adresleri kendimiz kaydederiz
+    private void indirmeBaslat(WebView v, String url, String userAgent, String contentDisposition, String mimeType) {
+        if (url == null || url.length() == 0) return;
+        try {
+            String low = url.toLowerCase(Locale.ROOT);
+            String ad = indirAdTemizle(URLUtil.guessFileName(url, contentDisposition, mimeType));
+            if (low.startsWith("data:")) { dataKaydet(url, ad, mimeType); return; }
+            if (low.startsWith("blob:")) { blobIndir(v, url, ad, mimeType); return; }
+            if (!(low.startsWith("http:") || low.startsWith("https:"))) {
+                indirMesaj("Bu adres indirilemiyor.");
+                return;
+            }
+            DownloadManager.Request r = new DownloadManager.Request(Uri.parse(url));
+            if (mimeType != null && mimeType.length() > 0) r.setMimeType(mimeType);
+            String cerez = CookieManager.getInstance().getCookie(url);   // girişli sitelerde indirme için
+            if (cerez != null) r.addRequestHeader("Cookie", cerez);
+            if (userAgent != null) r.addRequestHeader("User-Agent", userAgent);
+            String ref = v.getUrl();
+            if (ref != null) r.addRequestHeader("Referer", ref);
+            r.setTitle(ad);
+            r.setDescription("UGCO");
+            r.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+            try {
+                r.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, ad);
+                dm.enqueue(r);
+            } catch (Exception e1) {
+                // eski Android'de depolama izni yoksa uygulamanın kendi indirme klasörüne
+                r.setDestinationInExternalFilesDir(MainActivity.this, Environment.DIRECTORY_DOWNLOADS, ad);
+                dm.enqueue(r);
+            }
+            indirMesaj("İndiriliyor: " + ad);
+        } catch (Exception e) {
+            indirMesaj("İndirme başlatılamadı.");
+        }
+    }
+
+    private void dataKaydet(final String url, final String ad, final String mimeType) {
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    int vir = url.indexOf(',');
+                    if (vir < 0) throw new IllegalArgumentException("data adresi bozuk");
+                    String baslik = url.substring(5, vir);
+                    String yuk = url.substring(vir + 1);
+                    byte[] b = baslik.toLowerCase(Locale.ROOT).endsWith(";base64")
+                            ? Base64.decode(yuk, Base64.DEFAULT)
+                            : Uri.decode(yuk).getBytes("UTF-8");
+                    String m = baslik.split(";")[0];
+                    dosyaKaydet(b, ad, m.length() > 0 ? m : mimeType);
+                } catch (Exception e) {
+                    indirMesaj("Dosya kaydedilemedi.");
+                }
+            }
+        }).start();
+    }
+
+    // blob: adresi yalnızca sayfanın kendi içinden okunabilir: sayfada fetch çalıştırıp sonucu dar köprüye (UgcoIndir) aktarırız
+    private void blobIndir(WebView v, String url, String ad, String mimeType) {
+        blobJeton = Long.toHexString(System.nanoTime()) + Long.toHexString(Double.doubleToLongBits(Math.random()));
+        blobJetonZaman = System.currentTimeMillis();
+        String js = "(function(){var J=" + JSONObject.quote(blobJeton) + ",N=" + JSONObject.quote(ad) + ",M=" + JSONObject.quote(mimeType == null ? "" : mimeType) + ";"
+                + "fetch(" + JSONObject.quote(url) + ").then(function(r){return r.blob();}).then(function(b){var f=new FileReader();"
+                + "f.onloadend=function(){UgcoIndir.kaydet(J,N,M||b.type||'',String(f.result));};f.readAsDataURL(b);})"
+                + ".catch(function(e){UgcoIndir.hata(J);});})();";
+        v.evaluateJavascript(js, null);
+        indirMesaj("Hazırlanıyor: " + ad);
+    }
+
+    // Dosyayı kaydeder: Android 10+ ise İndirilenler/UGCO, eskiyse uygulamanın kendi indirme klasörü
+    private void dosyaKaydet(byte[] veri, String ad, String mimeType) {
+        String temiz = indirAdTemizle(ad);
+        String tur = (mimeType == null || mimeType.length() == 0) ? "application/octet-stream" : mimeType;
+        try {
+            String yer;
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentValues cv = new ContentValues();
+                cv.put(MediaStore.Downloads.DISPLAY_NAME, temiz);
+                cv.put(MediaStore.Downloads.MIME_TYPE, tur);
+                cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/UGCO");
+                cv.put(MediaStore.Downloads.IS_PENDING, 1);
+                Uri u = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (u == null) throw new java.io.IOException("kayıt açılamadı");
+                OutputStream o = getContentResolver().openOutputStream(u);
+                try { o.write(veri); } finally { o.close(); }
+                cv.clear();
+                cv.put(MediaStore.Downloads.IS_PENDING, 0);
+                getContentResolver().update(u, cv, null, null);
+                yer = "İndirilenler/UGCO";
+            } else {
+                File k = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                if (k == null) throw new java.io.IOException("klasör yok");
+                if (!k.exists()) k.mkdirs();
+                File f = new File(k, temiz);
+                if (f.exists()) f = new File(k, System.currentTimeMillis() + "_" + temiz);
+                FileOutputStream o = new FileOutputStream(f);
+                try { o.write(veri); } finally { o.close(); }
+                yer = f.getAbsolutePath();
+            }
+            indirMesaj("Kaydedildi: " + temiz + "  (" + yer + ")");
+        } catch (Exception e) {
+            indirMesaj("Dosya kaydedilemedi.");
+        }
+    }
+
+    // Web görüntüleyicideki sayfaların kullanabildiği TEK köprü. Yalnızca kullanıcı bir blob indirmesi başlattıktan sonraki
+    // 60 saniye içinde, doğru tek kullanımlık jetonla ve en çok ~45 MB için çalışır; başka bir şey yapamaz.
+    private class BlobKopru {
+        private boolean gecerli(String jeton) {
+            boolean ok = blobJeton != null && blobJeton.equals(jeton)
+                    && System.currentTimeMillis() - blobJetonZaman < 60000;
+            if (ok) blobJeton = null;   // tek kullanım
+            return ok;
+        }
+
+        @JavascriptInterface
+        public void kaydet(String jeton, String ad, String mimeType, String veri) {
+            if (!gecerli(jeton) || veri == null) return;
+            if (veri.length() > 60000000) { indirMesaj("Dosya çok büyük."); return; }
+            int vir = veri.indexOf(',');
+            if (vir < 0) { indirMesaj("Dosya kaydedilemedi."); return; }
+            try {
+                dosyaKaydet(Base64.decode(veri.substring(vir + 1), Base64.DEFAULT), ad, mimeType);
+            } catch (Exception e) {
+                indirMesaj("Dosya kaydedilemedi.");
+            }
+        }
+
+        @JavascriptInterface
+        public void hata(String jeton) {
+            if (gecerli(jeton)) indirMesaj("Dosya indirilemedi.");
+        }
     }
 
     private void jsCagir(String js) {
