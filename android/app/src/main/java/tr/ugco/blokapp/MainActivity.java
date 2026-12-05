@@ -110,12 +110,25 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     private static final int IZIN_KONUM = 103;
     private static final int ISTEK_KONUS = 78;
     private static final int ISTEK_GALERI = 77;
+    private static final int ISTEK_DOSYA_YUKLE = 80;   // web görüntüleyicide <input type=file> dosya seçici
     // Tasarımdaki "Web görüntüleyici" bileşenleri: bileşen adı -> gerçek WebView
     private final HashMap<String, WebView> webler = new HashMap<String, WebView>();
     // Web görüntüleyicinin açtığı pencereler (örn. "Google ile giriş" açılır penceresi)
     private final ArrayList<WebView> popuplar = new ArrayList<WebView>();
     // blob: adresli indirmeler için tek kullanımlık, kısa ömürlü izin (yalnızca kullanıcı indirme başlattıysa)
     private String blobJeton = null;
+    // Web görüntüleyicide açık dosya seçici bekleyen yanıt (iptal edilse bile mutlaka yanıtlanmalı)
+    private android.webkit.ValueCallback<Uri[]> yuklemeCb = null;
+    // Sayfada <a download="ad"> tıklanınca adı kaydeden kanca: WebView bu adı indirme dinleyicisine iletmez
+    private static final String INDIR_KANCA =
+            "(function(){if(window.__ugcoDlHook)return;window.__ugcoDlHook=1;"
+            + "function kayit(a){try{if(a&&a.hasAttribute&&a.hasAttribute('download')){window.__ugcoDl={h:a.href,n:a.getAttribute('download')||'',t:Date.now()};}}catch(e){}}"
+            + "var oc=HTMLAnchorElement.prototype.click;"
+            + "HTMLAnchorElement.prototype.click=function(){kayit(this);return oc.apply(this,arguments);};"
+            + "var od=EventTarget.prototype.dispatchEvent;"
+            + "EventTarget.prototype.dispatchEvent=function(e){try{if(e&&e.type==='click'&&this instanceof HTMLAnchorElement)kayit(this);}catch(x){}return od.apply(this,arguments);};"
+            + "document.addEventListener('click',function(e){try{var t=e.target;var a=t&&t.closest?t.closest('a[download]'):null;if(a)kayit(a);}catch(x){}},true);"
+            + "})();";
     private long blobJetonZaman = 0;
     // Resim öğeleri Web/Kamera üstünde göstermek için native ImageView katmanları
     private final HashMap<String, ImageView> ustler = new HashMap<String, ImageView>();
@@ -226,7 +239,13 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             }
 
             @Override
+            public void onPageStarted(WebView view, String startedUrl, android.graphics.Bitmap icon) {
+                view.evaluateJavascript(INDIR_KANCA, null);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String finishedUrl) {
+                view.evaluateJavascript(INDIR_KANCA, null);
                 if (Build.VERSION.SDK_INT >= 21) CookieManager.getInstance().flush();   // oturum kalıcı olsun
                 if (id != null) {
                     jsCagir("window.ugcoWebYuklendi&&window.ugcoWebYuklendi(" + JSONObject.quote(id) + "," + JSONObject.quote(finishedUrl == null ? "" : finishedUrl) + ")");
@@ -255,7 +274,11 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         v.setDownloadListener(new DownloadListener() {
             @Override
             public void onDownloadStart(String url, String userAgent, String contentDisposition, String mimeType, long contentLength) {
-                indirmeBaslat(v, url, userAgent, contentDisposition, mimeType);
+                if (id == null) {
+                    indirmeBaslat(v, url, userAgent, contentDisposition, mimeType, null);
+                } else {
+                    indirmeAdSor(v, url, userAgent, contentDisposition, mimeType);
+                }
                 // İndirme için açılıp boş kalan pencereyi kapat (blob indirmesinde pencere işini bitirene dek açık kalır)
                 if (id == null && !v.canGoBack() && url != null && !url.toLowerCase(Locale.ROOT).startsWith("blob:")) popupKapat(v);
             }
@@ -273,6 +296,24 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
                 WebView.WebViewTransport t = (WebView.WebViewTransport) resultMsg.obj;
                 t.setWebView(p);
                 resultMsg.sendToTarget();
+                return true;
+            }
+
+            // <input type="file"> (dosya yükleme): sistemin dosya seçicisini aç, seçileni sayfaya ver
+            @Override
+            public boolean onShowFileChooser(WebView view, android.webkit.ValueCallback<Uri[]> cb, FileChooserParams params) {
+                if (yuklemeCb != null) {
+                    yuklemeCb.onReceiveValue(null);   // önceki bekleyen istek açık kalmasın
+                    yuklemeCb = null;
+                }
+                yuklemeCb = cb;
+                try {
+                    startActivityForResult(params.createIntent(), ISTEK_DOSYA_YUKLE);
+                } catch (Exception e) {
+                    yuklemeCb = null;
+                    cb.onReceiveValue(null);
+                    indirMesaj("Dosya seçici açılamadı.");
+                }
                 return true;
             }
 
@@ -335,7 +376,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
 
     // Dosya adı: önce Content-Disposition, sonra adresin son parçası. Var olan uzantıya (.php gibi) ASLA dokunmaz;
     // (URLUtil.guessFileName sunucu türü uyuşmazsa uzantıyı atıp .bin yazıyordu)
-    private String indirAdBul(String url, String contentDisposition, String mimeType) {
+    private String indirAdBul(String url, String contentDisposition, String mimeType, String onerilenAd) {
         String ad = null;
         if (contentDisposition != null) {
             java.util.regex.Matcher m1 = java.util.regex.Pattern.compile(
@@ -347,6 +388,9 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
                         "filename\\s*=\\s*(?:\"([^\"]*)\"|([^;]+))", java.util.regex.Pattern.CASE_INSENSITIVE).matcher(contentDisposition);
                 if (m2.find()) ad = m2.group(1) != null ? m2.group(1) : m2.group(2).trim();
             }
+        }
+        if ((ad == null || ad.trim().length() == 0) && onerilenAd != null && onerilenAd.trim().length() > 0) {
+            ad = onerilenAd;   // sayfadaki <a download="ad"> adı (blob:/data: ve adı sunucudan gelmeyen indirmelerde)
         }
         if (ad == null || ad.trim().length() == 0) {
             try {
@@ -378,11 +422,39 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     }
 
     // http/https: Android'in indirme yöneticisi (bildirim + ilerleme); data: ve blob: adresleri kendimiz kaydederiz
-    private void indirmeBaslat(WebView v, String url, String userAgent, String contentDisposition, String mimeType) {
+    // WebView, <a download="ad"> adını iletmez: sayfada kancayla kaydettiğimiz adı okuyup indirmeyi başlatır
+    private void indirmeAdSor(final WebView v, final String url, final String userAgent, final String contentDisposition, final String mimeType) {
+        try {
+            v.evaluateJavascript("(function(){try{var d=window.__ugcoDl;return d?JSON.stringify({h:d.h,n:d.n,a:Date.now()-d.t}):'';}catch(e){return '';}})()",
+                    new android.webkit.ValueCallback<String>() {
+                        public void onReceiveValue(String deger) {
+                            String ad = null;
+                            try {
+                                if (deger != null && deger.length() > 2 && !"null".equals(deger)) {
+                                    Object o = new org.json.JSONTokener(deger).nextValue();
+                                    JSONObject d = new JSONObject(String.valueOf(o));
+                                    String n = d.optString("n", "");
+                                    String h = d.optString("h", "");
+                                    long yas = d.optLong("a", 999999);
+                                    // aynı adres ya da son 5 saniye içindeki tıklama
+                                    if (n.length() > 0 && (h.equals(url) || yas <= 5000)) ad = n;
+                                }
+                            } catch (Exception e) {
+                                ad = null;
+                            }
+                            indirmeBaslat(v, url, userAgent, contentDisposition, mimeType, ad);
+                        }
+                    });
+        } catch (Exception e) {
+            indirmeBaslat(v, url, userAgent, contentDisposition, mimeType, null);
+        }
+    }
+
+    private void indirmeBaslat(WebView v, String url, String userAgent, String contentDisposition, String mimeType, String onerilenAd) {
         if (url == null || url.length() == 0) return;
         try {
             String low = url.toLowerCase(Locale.ROOT);
-            String ad = indirAdBul(url, contentDisposition, mimeType);
+            String ad = indirAdBul(url, contentDisposition, mimeType, onerilenAd);
             if (low.startsWith("data:")) { dataKaydet(url, ad, mimeType); return; }
             if (low.startsWith("blob:")) { blobIndir(v, url, ad, mimeType); return; }
             if (!(low.startsWith("http:") || low.startsWith("https:"))) {
@@ -869,6 +941,12 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     @Override
     protected void onActivityResult(int istek, int sonuc, Intent veri) {
         super.onActivityResult(istek, sonuc, veri);
+        if (istek == ISTEK_DOSYA_YUKLE) {
+            android.webkit.ValueCallback<Uri[]> cb = yuklemeCb;
+            yuklemeCb = null;
+            if (cb != null) cb.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(sonuc, veri));   // iptalde null
+            return;
+        }
         if (istek == ISTEK_KONUS) {
             ArrayList<String> l = (sonuc == RESULT_OK && veri != null) ? veri.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS) : null;
             String t = (l != null && l.size() > 0) ? l.get(0) : "";
@@ -1649,6 +1727,10 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
 
     @Override
     protected void onDestroy() {
+        if (yuklemeCb != null) {
+            yuklemeCb.onReceiveValue(null);
+            yuklemeCb = null;
+        }
         muzKapat();
         konumKapat();
         kameraKapat();
