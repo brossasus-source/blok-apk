@@ -77,6 +77,11 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     private TextToSpeech tts;
     private boolean ttsHazir = false;
     private boolean geriKilitli = false;
+    // "Geri tuşuna 2 kez basılınca kapat" bloğu
+    private boolean geriCiftAktif = false;
+    private long geriCiftSure = 2000;
+    private long geriCiftSon = 0;
+    private String geriCiftMesaj = "";
     private SensorManager sm;
     private boolean sensorIstek = false;
     private volatile float ax = 0, ay = 0, az = 0;
@@ -1429,6 +1434,17 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             geriKilitli = kilit;
         }
 
+        // Geri tuşuna sn saniye içinde art arda 2 kez basılınca uygulamayı kapat; ilk basışta mesaj göster
+        @JavascriptInterface
+        public void geriCift(double sn, String mesaj) {
+            if (!(sn > 0)) sn = 2;
+            if (sn > 10) sn = 10;
+            geriCiftSure = (long) (sn * 1000);
+            geriCiftMesaj = mesaj == null ? "" : mesaj;
+            geriCiftSon = 0;
+            geriCiftAktif = true;
+        }
+
         // Resim öğesini Web/Kamera katmanının üstünde native ImageView olarak gösterir
         @JavascriptInterface
         public void ustResimEkle(final String id, final double x, final double y, final double w, final double h, final String src, final String fit) {
@@ -1640,7 +1656,21 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             web.evaluateJavascript("window.ugcoGeri && window.ugcoGeri()", null);
             return;
         }
-        if (web.canGoBack()) web.goBack(); else super.onBackPressed();
+        if (web.canGoBack()) {
+            web.goBack();
+            return;
+        }
+        if (geriCiftAktif) {
+            long simdi = System.currentTimeMillis();
+            if (geriCiftSon != 0 && simdi - geriCiftSon <= geriCiftSure) {
+                finish();
+                return;
+            }
+            geriCiftSon = simdi;
+            if (geriCiftMesaj.length() > 0) Toast.makeText(MainActivity.this, geriCiftMesaj, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        super.onBackPressed();
     }
 
     @Override
