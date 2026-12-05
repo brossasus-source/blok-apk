@@ -62,7 +62,7 @@ import android.os.Message;
 import android.os.Environment;
 import android.app.DownloadManager;
 import android.webkit.DownloadListener;
-import android.webkit.URLUtil;
+import android.webkit.MimeTypeMap;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.Toast;
@@ -333,12 +333,56 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         return ad;
     }
 
+    // Dosya adı: önce Content-Disposition, sonra adresin son parçası. Var olan uzantıya (.php gibi) ASLA dokunmaz;
+    // (URLUtil.guessFileName sunucu türü uyuşmazsa uzantıyı atıp .bin yazıyordu)
+    private String indirAdBul(String url, String contentDisposition, String mimeType) {
+        String ad = null;
+        if (contentDisposition != null) {
+            java.util.regex.Matcher m1 = java.util.regex.Pattern.compile(
+                    "filename\\*\\s*=\\s*[^']*'[^']*'([^;]+)", java.util.regex.Pattern.CASE_INSENSITIVE).matcher(contentDisposition);
+            if (m1.find()) {
+                ad = Uri.decode(m1.group(1).trim());
+            } else {
+                java.util.regex.Matcher m2 = java.util.regex.Pattern.compile(
+                        "filename\\s*=\\s*(?:\"([^\"]*)\"|([^;]+))", java.util.regex.Pattern.CASE_INSENSITIVE).matcher(contentDisposition);
+                if (m2.find()) ad = m2.group(1) != null ? m2.group(1) : m2.group(2).trim();
+            }
+        }
+        if (ad == null || ad.trim().length() == 0) {
+            try {
+                String son = Uri.parse(url).getLastPathSegment();
+                if (son != null) ad = Uri.decode(son);
+            } catch (Exception e) {
+                ad = null;
+            }
+        }
+        if (ad == null) ad = "";
+        int kes = Math.max(ad.lastIndexOf('/'), ad.lastIndexOf('\\'));   // yol parçalarını at
+        if (kes >= 0) ad = ad.substring(kes + 1);
+        ad = indirAdTemizle(ad);
+        if (ad.lastIndexOf('.') <= 0 && mimeType != null && !mimeType.equalsIgnoreCase("application/octet-stream")) {
+            String uz = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType);   // yalnızca uzantı HİÇ yoksa ekle
+            if (uz != null) ad = ad + "." + uz;
+        }
+        return ad;
+    }
+
+    // Kayıt türünü dosya adındaki uzantıdan seçer: tür ile uzantı uyuşursa sistem adı değiştirmez
+    private String indirTur(String ad, String verilenTur) {
+        int n = ad.lastIndexOf('.');
+        if (n > 0 && n < ad.length() - 1) {
+            String t = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ad.substring(n + 1).toLowerCase(Locale.ROOT));
+            return t != null ? t : "application/octet-stream";   // bilinmeyen uzantı (örn. .php): ad bozulmasın
+        }
+        return (verilenTur == null || verilenTur.length() == 0) ? "application/octet-stream" : verilenTur;
+    }
+
     // http/https: Android'in indirme yöneticisi (bildirim + ilerleme); data: ve blob: adresleri kendimiz kaydederiz
     private void indirmeBaslat(WebView v, String url, String userAgent, String contentDisposition, String mimeType) {
         if (url == null || url.length() == 0) return;
         try {
             String low = url.toLowerCase(Locale.ROOT);
-            String ad = indirAdTemizle(URLUtil.guessFileName(url, contentDisposition, mimeType));
+            String ad = indirAdBul(url, contentDisposition, mimeType);
             if (low.startsWith("data:")) { dataKaydet(url, ad, mimeType); return; }
             if (low.startsWith("blob:")) { blobIndir(v, url, ad, mimeType); return; }
             if (!(low.startsWith("http:") || low.startsWith("https:"))) {
@@ -346,7 +390,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
                 return;
             }
             DownloadManager.Request r = new DownloadManager.Request(Uri.parse(url));
-            if (mimeType != null && mimeType.length() > 0) r.setMimeType(mimeType);
+            r.setMimeType(indirTur(ad, mimeType));
             String cerez = CookieManager.getInstance().getCookie(url);   // girişli sitelerde indirme için
             if (cerez != null) r.addRequestHeader("Cookie", cerez);
             if (userAgent != null) r.addRequestHeader("User-Agent", userAgent);
@@ -405,7 +449,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     // Dosyayı kaydeder: Android 10+ ise İndirilenler/UGCO, eskiyse uygulamanın kendi indirme klasörü
     private void dosyaKaydet(byte[] veri, String ad, String mimeType) {
         String temiz = indirAdTemizle(ad);
-        String tur = (mimeType == null || mimeType.length() == 0) ? "application/octet-stream" : mimeType;
+        String tur = indirTur(temiz, mimeType);
         try {
             String yer;
             if (Build.VERSION.SDK_INT >= 29) {
