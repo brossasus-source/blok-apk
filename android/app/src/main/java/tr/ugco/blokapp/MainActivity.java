@@ -108,6 +108,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     private boolean konumBekliyor = false;
     private long sonGpsZaman = 0;
     private static final int IZIN_KONUM = 103;
+    private static final int IZIN_WEB_MEDYA = 104;   // web görüntüleyicideki sitenin kamera / mikrofon isteği
     private static final int ISTEK_KONUS = 78;
     private static final int ISTEK_GALERI = 77;
     private static final int ISTEK_DOSYA_YUKLE = 80;   // web görüntüleyicide <input type=file> dosya seçici
@@ -117,6 +118,10 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     private final ArrayList<WebView> popuplar = new ArrayList<WebView>();
     // blob: adresli indirmeler için tek kullanımlık, kısa ömürlü izin (yalnızca kullanıcı indirme başlattıysa)
     private String blobJeton = null;
+    // Web görüntüleyicide kamera/mikrofon: oturum boyunca onaylanan "site|tür" kayıtları ve Android izni sonucu beklenen istek
+    private final java.util.HashSet<String> webMedyaOnayli = new java.util.HashSet<String>();
+    private android.webkit.PermissionRequest webMedyaBekleyen = null;
+    private String[] webMedyaKaynaklar = null;
     // Web görüntüleyicide açık dosya seçici bekleyen yanıt (iptal edilse bile mutlaka yanıtlanmalı)
     private android.webkit.ValueCallback<Uri[]> yuklemeCb = null;
     // Sayfada <a download="ad"> tıklanınca adı kaydeden kanca: WebView bu adı indirme dinleyicisine iletmez
@@ -315,6 +320,22 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
                     indirMesaj("Dosya seçici açılamadı.");
                 }
                 return true;
+            }
+
+            // Site kamera / mikrofon istediğinde (getUserMedia). Bu yöntem yoksa Android isteği sessizce reddeder.
+            @Override
+            public void onPermissionRequest(final android.webkit.PermissionRequest request) {
+                runOnUiThread(new Runnable() {
+                    public void run() { webMedyaIste(request); }
+                });
+            }
+
+            @Override
+            public void onPermissionRequestCanceled(android.webkit.PermissionRequest request) {
+                if (request == webMedyaBekleyen) {
+                    webMedyaBekleyen = null;
+                    webMedyaKaynaklar = null;
+                }
             }
 
             // Site window.close() derse (giriş bitince) açılır pencereyi kapat
@@ -583,6 +604,102 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         }
     }
 
+    // ---- Web görüntüleyicide kamera / mikrofon (getUserMedia) ----
+    // Sitenin isteğini önce kullanıcıya sorar (oturum boyunca site başına hatırlanır), sonra gerekirse Android iznini ister.
+    private void webMedyaIste(final android.webkit.PermissionRequest r) {
+        boolean kam = false, mik = false;
+        for (String k : r.getResources()) {
+            if (android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(k)) kam = true;
+            else if (android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(k)) mik = true;
+        }
+        if (!kam && !mik) {   // yalnızca kamera/mikrofon desteklenir
+            webMedyaRed(r);
+            return;
+        }
+        final String[] kaynaklar;
+        if (kam && mik) kaynaklar = new String[]{android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE, android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE};
+        else if (kam) kaynaklar = new String[]{android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE};
+        else kaynaklar = new String[]{android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE};
+        final String site = r.getOrigin() == null ? "" : r.getOrigin().toString();
+        final String anahtar = site + "|" + (kam ? "k" : "") + (mik ? "m" : "");
+        if (webMedyaOnayli.contains(anahtar)) {
+            webMedyaAndroidIzni(r, kaynaklar);
+            return;
+        }
+        if (isFinishing()) {
+            webMedyaRed(r);
+            return;
+        }
+        String ne = (kam && mik) ? "kamerayı ve mikrofonu" : (kam ? "kamerayı" : "mikrofonu");
+        try {
+            new AlertDialog.Builder(MainActivity.this)
+                    .setTitle("İzin isteği")
+                    .setMessage(site + " adresi " + ne + " kullanmak istiyor. İzin verilsin mi?")
+                    .setPositiveButton("İzin ver", new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface d, int w) {
+                            webMedyaOnayli.add(anahtar);
+                            webMedyaAndroidIzni(r, kaynaklar);
+                        }
+                    })
+                    .setNegativeButton("Reddet", new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface d, int w) { webMedyaRed(r); }
+                    })
+                    .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                        public void onCancel(DialogInterface d) { webMedyaRed(r); }
+                    })
+                    .show();
+        } catch (Exception e) {
+            webMedyaRed(r);
+        }
+    }
+
+    private String webMedyaIzinAdi(String kaynak) {
+        return android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(kaynak)
+                ? Manifest.permission.CAMERA : Manifest.permission.RECORD_AUDIO;
+    }
+
+    private void webMedyaRed(android.webkit.PermissionRequest r) {
+        try { r.deny(); } catch (Exception e) { /* istek zaten iptal edilmiş olabilir */ }
+    }
+
+    // Android (çalışma zamanı) iznini kontrol eder; eksikse ister, sonucu onRequestPermissionsResult'ta işlenir
+    private void webMedyaAndroidIzni(android.webkit.PermissionRequest r, String[] kaynaklar) {
+        ArrayList<String> eksik = new ArrayList<String>();
+        if (Build.VERSION.SDK_INT >= 23) {
+            for (String k : kaynaklar) {
+                String p = webMedyaIzinAdi(k);
+                if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) eksik.add(p);
+            }
+        }
+        if (eksik.isEmpty()) {
+            try { r.grant(kaynaklar); } catch (Exception e) { /* istek iptal edilmiş olabilir */ }
+            return;
+        }
+        if (webMedyaBekleyen != null) webMedyaRed(webMedyaBekleyen);   // önceki bekleyen istek açık kalmasın
+        webMedyaBekleyen = r;
+        webMedyaKaynaklar = kaynaklar;
+        requestPermissions(eksik.toArray(new String[eksik.size()]), IZIN_WEB_MEDYA);
+    }
+
+    // Android izin penceresi kapandı: hepsi verildiyse siteye ver, değilse reddet
+    private void webMedyaSonuc() {
+        android.webkit.PermissionRequest r = webMedyaBekleyen;
+        String[] k = webMedyaKaynaklar;
+        webMedyaBekleyen = null;
+        webMedyaKaynaklar = null;
+        if (r == null || k == null) return;
+        boolean hepsi = true;
+        for (String x : k) {
+            if (Build.VERSION.SDK_INT >= 23 && checkSelfPermission(webMedyaIzinAdi(x)) != PackageManager.PERMISSION_GRANTED) hepsi = false;
+        }
+        if (hepsi) {
+            try { r.grant(k); } catch (Exception e) { /* istek iptal edilmiş olabilir */ }
+        } else {
+            webMedyaRed(r);
+            indirMesaj("Kamera/mikrofon izni verilmedi. Uygulama ayarlarından izin verebilirsiniz.");
+        }
+    }
+
     private void jsCagir(String js) {
         web.evaluateJavascript(js, null);
     }
@@ -741,6 +858,10 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     @Override
     public void onRequestPermissionsResult(int istek, String[] izinler, int[] sonuclar) {
         super.onRequestPermissionsResult(istek, izinler, sonuclar);
+        if (istek == IZIN_WEB_MEDYA) {
+            webMedyaSonuc();
+            return;
+        }
         if (istek == IZIN_KAMERA && kameraBekliyor) {
             kameraBekliyor = false;
             if (sonuclar.length > 0 && sonuclar[0] == PackageManager.PERMISSION_GRANTED) {
@@ -1730,6 +1851,10 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         if (yuklemeCb != null) {
             yuklemeCb.onReceiveValue(null);
             yuklemeCb = null;
+        }
+        if (webMedyaBekleyen != null) {
+            webMedyaRed(webMedyaBekleyen);
+            webMedyaBekleyen = null;
         }
         muzKapat();
         konumKapat();
