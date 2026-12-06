@@ -109,6 +109,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     private long sonGpsZaman = 0;
     private static final int IZIN_KONUM = 103;
     private static final int IZIN_WEB_MEDYA = 104;   // web görüntüleyicideki sitenin kamera / mikrofon isteği
+    private static final int IZIN_WEB_KONUM = 105;   // web görüntüleyicideki sitenin konum isteği
     private static final int ISTEK_KONUS = 78;
     private static final int ISTEK_GALERI = 77;
     private static final int ISTEK_DOSYA_YUKLE = 80;   // web görüntüleyicide <input type=file> dosya seçici
@@ -122,6 +123,10 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     private final java.util.HashSet<String> webMedyaOnayli = new java.util.HashSet<String>();
     private android.webkit.PermissionRequest webMedyaBekleyen = null;
     private String[] webMedyaKaynaklar = null;
+    // Web görüntüleyicide konum (navigator.geolocation): oturum boyunca onaylanan siteler ve Android izni sonucu beklenen istek
+    private final java.util.HashSet<String> webKonumOnayli = new java.util.HashSet<String>();
+    private android.webkit.GeolocationPermissions.Callback webKonumCb = null;
+    private String webKonumSite = null;
     // Web görüntüleyicide açık dosya seçici bekleyen yanıt (iptal edilse bile mutlaka yanıtlanmalı)
     private android.webkit.ValueCallback<Uri[]> yuklemeCb = null;
     // Sayfada <a download="ad"> tıklanınca adı kaydeden kanca: WebView bu adı indirme dinleyicisine iletmez
@@ -232,6 +237,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         ws.setSupportMultipleWindows(true);                  // onCreateWindow çağrılsın
         ws.setMediaPlaybackRequiresUserGesture(false);
         ws.setAllowFileAccess(false);
+        ws.setGeolocationEnabled(true);
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -336,6 +342,21 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
                     webMedyaBekleyen = null;
                     webMedyaKaynaklar = null;
                 }
+            }
+
+            // Site konum istediğinde (navigator.geolocation). Bu yöntem yoksa Android isteği sessizce reddeder.
+            @Override
+            public void onGeolocationPermissionsShowPrompt(final String origin, final android.webkit.GeolocationPermissions.Callback callback) {
+                runOnUiThread(new Runnable() {
+                    public void run() { webKonumIste(origin, callback); }
+                });
+            }
+
+            @Override
+            public void onGeolocationPermissionsHidePrompt() {
+                // site isteği geri çekti: bekleyen yanıt geçersiz
+                webKonumCb = null;
+                webKonumSite = null;
             }
 
             // Site window.close() derse (giriş bitince) açılır pencereyi kapat
@@ -700,6 +721,74 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         }
     }
 
+    // ---- Web görüntüleyicide konum (navigator.geolocation) ----
+    // Sitenin isteğini önce kullanıcıya sorar (oturum boyunca site başına hatırlanır), sonra gerekirse Android konum iznini ister.
+    private void webKonumIste(String site, final android.webkit.GeolocationPermissions.Callback cb) {
+        final String adres = site == null ? "" : site;
+        if (webKonumOnayli.contains(adres)) {
+            webKonumAndroidIzni(adres, cb);
+            return;
+        }
+        if (isFinishing()) {
+            webKonumYanit(cb, adres, false);
+            return;
+        }
+        try {
+            new AlertDialog.Builder(MainActivity.this)
+                    .setTitle("İzin isteği")
+                    .setMessage(adres + " adresi konumunuzu görmek istiyor. İzin verilsin mi?")
+                    .setPositiveButton("İzin ver", new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface d, int w) {
+                            webKonumOnayli.add(adres);
+                            webKonumAndroidIzni(adres, cb);
+                        }
+                    })
+                    .setNegativeButton("Reddet", new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface d, int w) { webKonumYanit(cb, adres, false); }
+                    })
+                    .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                        public void onCancel(DialogInterface d) { webKonumYanit(cb, adres, false); }
+                    })
+                    .show();
+        } catch (Exception e) {
+            webKonumYanit(cb, adres, false);
+        }
+    }
+
+    private void webKonumYanit(android.webkit.GeolocationPermissions.Callback cb, String site, boolean izin) {
+        try { cb.invoke(site, izin, false); } catch (Exception e) { /* istek geri çekilmiş olabilir */ }
+    }
+
+    // Kesin ya da yaklaşık konum izninden biri yeterli
+    private boolean webKonumAndroidVar() {
+        return Build.VERSION.SDK_INT < 23
+                || checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                || checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void webKonumAndroidIzni(String site, android.webkit.GeolocationPermissions.Callback cb) {
+        if (webKonumAndroidVar()) {
+            webKonumYanit(cb, site, true);
+            return;
+        }
+        if (webKonumCb != null) webKonumYanit(webKonumCb, webKonumSite, false);   // önceki bekleyen istek açık kalmasın
+        webKonumCb = cb;
+        webKonumSite = site;
+        requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION}, IZIN_WEB_KONUM);
+    }
+
+    // Android izin penceresi kapandı: izin varsa siteye ver, yoksa reddet
+    private void webKonumSonuc() {
+        android.webkit.GeolocationPermissions.Callback cb = webKonumCb;
+        String site = webKonumSite;
+        webKonumCb = null;
+        webKonumSite = null;
+        if (cb == null) return;
+        boolean var = webKonumAndroidVar();
+        webKonumYanit(cb, site, var);
+        if (!var) indirMesaj("Konum izni verilmedi. Uygulama ayarlarından izin verebilirsiniz.");
+    }
+
     private void jsCagir(String js) {
         web.evaluateJavascript(js, null);
     }
@@ -860,6 +949,10 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         super.onRequestPermissionsResult(istek, izinler, sonuclar);
         if (istek == IZIN_WEB_MEDYA) {
             webMedyaSonuc();
+            return;
+        }
+        if (istek == IZIN_WEB_KONUM) {
+            webKonumSonuc();
             return;
         }
         if (istek == IZIN_KAMERA && kameraBekliyor) {
@@ -1855,6 +1948,10 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         if (webMedyaBekleyen != null) {
             webMedyaRed(webMedyaBekleyen);
             webMedyaBekleyen = null;
+        }
+        if (webKonumCb != null) {
+            webKonumYanit(webKonumCb, webKonumSite, false);
+            webKonumCb = null;
         }
         muzKapat();
         konumKapat();
