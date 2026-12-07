@@ -625,6 +625,21 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         }
     }
 
+    // İzin AndroidManifest.xml'de hiç tanımlı değilse Android izin penceresini göstermez, uygulama ayarlarında da listelemez
+    private boolean izinTanimliMi(String izin) {
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), PackageManager.GET_PERMISSIONS);
+            if (pi.requestedPermissions != null) {
+                for (String p : pi.requestedPermissions) {
+                    if (izin.equals(p)) return true;
+                }
+            }
+            return false;
+        } catch (Exception e) {
+            return true;   // bilinmiyorsa yanlış suçlama yapma
+        }
+    }
+
     // ---- Web görüntüleyicide kamera / mikrofon (getUserMedia) ----
     // Sitenin isteğini önce kullanıcıya sorar (oturum boyunca site başına hatırlanır), sonra gerekirse Android iznini ister.
     private void webMedyaIste(final android.webkit.PermissionRequest r) {
@@ -635,6 +650,14 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         }
         if (!kam && !mik) {   // yalnızca kamera/mikrofon desteklenir
             webMedyaRed(r);
+            return;
+        }
+        String yok = "";
+        if (kam && !izinTanimliMi(Manifest.permission.CAMERA)) yok += " CAMERA";
+        if (mik && !izinTanimliMi(Manifest.permission.RECORD_AUDIO)) yok += " RECORD_AUDIO";
+        if (yok.length() > 0) {
+            webMedyaRed(r);
+            indirMesaj("AndroidManifest.xml dosyasında şu izin tanımlı değil:" + yok + ". Eklenip APK yeniden derlenmeli.");
             return;
         }
         final String[] kaynaklar;
@@ -725,6 +748,11 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     // Sitenin isteğini önce kullanıcıya sorar (oturum boyunca site başına hatırlanır), sonra gerekirse Android konum iznini ister.
     private void webKonumIste(String site, final android.webkit.GeolocationPermissions.Callback cb) {
         final String adres = site == null ? "" : site;
+        if (!izinTanimliMi(Manifest.permission.ACCESS_FINE_LOCATION) && !izinTanimliMi(Manifest.permission.ACCESS_COARSE_LOCATION)) {
+            webKonumYanit(cb, adres, false);
+            indirMesaj("AndroidManifest.xml dosyasında konum izni (ACCESS_FINE_LOCATION) tanımlı değil. Eklenip APK yeniden derlenmeli.");
+            return;
+        }
         if (webKonumOnayli.contains(adres)) {
             webKonumAndroidIzni(adres, cb);
             return;
